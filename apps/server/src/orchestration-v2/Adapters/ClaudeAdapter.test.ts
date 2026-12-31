@@ -13921,6 +13921,71 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  // regression: #70040 nested subagents copied their owner's model and skipped transcript lookup
+  it.effect(
+    "uses the transcript model for a nested subagent without an explicit model or assistant frames",
+    () =>
+      Effect.gen(function* () {
+        const OUTER_TASK = "task-outer";
+        const OUTER_TOOL = "toolu-outer";
+        const NESTED_TASK = "task-nested";
+        const NESTED_TOOL = "toolu-nested";
+        const modelLookups: Array<string> = [];
+        const h = yield* makeClaudeHarness({
+          query: {
+            subagentModel: (input) => {
+              modelLookups.push(input.agentId);
+              return Effect.succeed(input.agentId === NESTED_TASK ? "claude-sonnet-4-6" : null);
+            },
+          },
+        });
+        const latest = (taskId: string) =>
+          h.harness
+            .eventsOf("subagent.updated")
+            .findLast((e) => e.subagent.nativeTaskRef?.nativeId === taskId)?.subagent;
+
+        yield* h.startTurn("Audit with a nested subagent.");
+        yield* h.claude.emitAll([
+          F.assistantToolUse({
+            id: OUTER_TOOL,
+            name: "Agent",
+            input: { description: "Outer", prompt: "Audit", model: "haiku" },
+          }),
+          subagentStarted({ taskId: OUTER_TASK, toolUseId: OUTER_TOOL }),
+          F.assistantToolUse(
+            {
+              id: NESTED_TOOL,
+              name: "Agent",
+              input: { description: "Nested check", prompt: "Reply with NESTED_OK" },
+            },
+            { parentToolUseId: OUTER_TOOL, model: "claude-haiku-5-5" },
+          ),
+          subagentStarted({
+            taskId: NESTED_TASK,
+            toolUseId: NESTED_TOOL,
+            description: "Nested check",
+            isBackgrounded: false,
+            spawnDepth: 2,
+            prompt: "Reply with NESTED_OK",
+          }),
+          F.taskNotification({
+            taskId: NESTED_TASK,
+            toolUseId: NESTED_TOOL,
+            summary: "NESTED_OK",
+          }),
+          F.result({ result: "Done." }),
+        ]);
+        yield* h.awaitTerminal(1);
+
+        const outer = latest(OUTER_TASK);
+        const nested = latest(NESTED_TASK);
+        assert.equal(nested?.parentNodeId, outer?.id);
+        assert.equal(nested?.status, "completed");
+        assert.equal(nested?.model, "claude-sonnet-4-6");
+        assert.include(modelLookups, NESTED_TASK);
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it.effect.each(["FORK-REPORT greetings", "/fork-probe"] as const)(
     "shows a forked skill's commands and reply %s in its subagent thread",
     (reply) =>
